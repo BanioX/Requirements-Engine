@@ -912,6 +912,25 @@ export function createApp({ store, buildInfo = {}, embedAllowedOrigins, managerP
     }
   });
 
+  // Unterthema wieder aus dem Baum lösen (Unmerge -> eigenständiges Hauptthema)
+  app.post('/api/stories/:id/unmerge', requireReviewAccess, async (req, res, next) => {
+    try {
+      const childId = parsePositiveId(req.params.id);
+      if (!childId) return res.status(400).json({ error: 'Ungültige ID.' });
+      if (!store.unmergeStory) {
+        return res.status(501).json({ error: 'Herauslösen nicht verfügbar.' });
+      }
+      const user = await resolveSessionUser(req);
+      const unmerged = await store.unmergeStory(childId, {
+        actorRole: user ? user.displayName : 'Betriebsverantwortung'
+      });
+      if (!unmerged) return res.status(404).json({ error: 'Unterthema nicht gefunden.' });
+      res.json(unmerged);
+    } catch (err) {
+      next(err);
+    }
+  });
+
   // Alle einzelnen Kundenfeedbacks / Fall-Logs zu einer Anforderung (beachtet Chef-Schalter 'own_only')
   app.get('/api/stories/:id/mentions', async (req, res, next) => {
     try {

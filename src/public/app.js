@@ -141,7 +141,13 @@ const I18N = {
     noNote: 'Ohne Zusatztext erfasst',
     customer: 'Kunde',
     merge: 'Zusammenführen',
-    mergePrompt: 'In welches Zielthema zusammenführen?',
+    mergePrompt: 'Als Unterthema in welches Hauptthema einhängen?',
+    mergeHint: 'Bleibt als sichtbarer Unterbaum inkl. Rückfragen, Notizen & Fällen erhalten.',
+    subtreeTitle: 'Unterbaum · Zusammengeführte Themen',
+    subtopicOne: 'Unterthema',
+    subtopics: 'Unterthemen',
+    unmerge: 'Aus Baum lösen',
+    toastUnmerged: 'Wieder als eigenes Hauptthema gelöst.',
     cancel: 'Abbrechen',
     noMergeTarget: 'Kein weiteres Thema vorhanden.',
     delete: 'Löschen',
@@ -373,8 +379,14 @@ const I18N = {
     noCases: 'No individual cases logged yet.',
     noNote: 'Logged without note',
     customer: 'Customer',
-    merge: 'Merge',
-    mergePrompt: 'Merge into which target topic?',
+    merge: 'Merge into tree',
+    mergePrompt: 'Attach as subtopic under which parent topic?',
+    mergeHint: 'Preserved as a visible subtree with all questions, notes & cases intact.',
+    subtreeTitle: 'Subtree · Merged Subtopics',
+    subtopicOne: 'subtopic',
+    subtopics: 'subtopics',
+    unmerge: 'Detach from tree',
+    toastUnmerged: 'Detached as standalone topic.',
     cancel: 'Cancel',
     noMergeTarget: 'No other topic available.',
     delete: 'Delete',
@@ -1649,7 +1661,8 @@ async function loadIdeas() {
     return `
       <div class="case-preview-top">
         <span>${esc(dt)}${tm ? ` · ${esc(tm)}` : ''}</span>
-        <div style="display:flex; gap:6px; align-items:center;">
+        <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+          ${m.is_from_child && m.source_story_title ? `<span class="tag-mini tag-blue">↳ ${esc(m.source_story_title.slice(0, 32))}</span>` : ''}
           ${dur > 0 ? `<span class="time-chip">${LUCIDE.clock} ${esc(fmtMMSS(dur))}</span>` : ''}
           ${m.channel ? `<span class="tag-mini">${esc(channelDisplay(m.channel))}</span>` : ''}
           ${m.interaction_ref ? `<span class="tag-mini" style="font-family:ui-monospace,Consolas,monospace;">#${esc(m.interaction_ref)}</span>` : ''}
@@ -1857,30 +1870,139 @@ async function loadIdeas() {
       const allowReview = canReviewUi();
       const allowDevelop = canDevelopUi();
       const allowDecide = canDecideUi();
+      const children = Array.isArray(item.children) ? item.children : [];
       const mergeTargets =
         expanded && state.mergeSourceId === item.id
-          ? state.allStoriesCache.filter((other) => other.id !== item.id).slice(0, 8)
+          ? state.allStoriesCache.filter((other) => other.id !== item.id)
           : [];
 
       const mergeBoxHtml =
         expanded && state.mergeSourceId === item.id && allowReview
           ? `
-            <div class="case-preview">
+            <div class="merge-picker-box">
               <div class="case-preview-top">
-                <strong style="color:var(--ink);">${esc(t('mergePrompt'))}</strong>
+                <div>
+                  <strong style="color:var(--ink);">${esc(t('mergePrompt'))}</strong>
+                  <div style="font-size:0.74rem; color:var(--silver-3); margin-top:2px;">${esc(t('mergeHint'))}</div>
+                </div>
                 <button type="button" class="text-link js-merge-cancel">${esc(t('cancel'))}</button>
               </div>
-              <div class="badge-cloud">
+              <div class="badge-cloud" style="margin-top:8px;">
                 ${
                   mergeTargets.length === 0
                     ? `<span style="font-size:0.78rem; color:var(--silver-3);">${esc(t('noMergeTarget'))}</span>`
                     : mergeTargets
                         .map(
                           (tgt) =>
-                            `<button type="button" class="case-badge js-merge-target" data-source="${item.id}" data-target="${tgt.id}"><span>${esc(tgt.title.slice(0, 46))}</span> <span class="case-badge-dur">${tgt.votes}×</span></button>`
+                            `<button type="button" class="case-badge js-merge-target" data-source="${item.id}" data-target="${tgt.id}"><span>${esc(tgt.title.slice(0, 56))}</span> <span class="case-badge-dur">${tgt.votes}×</span></button>`
                         )
                         .join('')
                 }
+              </div>
+            </div>
+          `
+          : '';
+
+      const subtreeBadgeHtml =
+        children.length > 0
+          ? `<span class="tag-mini tag-blue" style="display:inline-flex; align-items:center; gap:4px;">${LUCIDE.gitMerge} ${children.length} ${esc(children.length === 1 ? t('subtopicOne') : t('subtopics'))}</span>`
+          : '';
+
+      const subtreeCompactHtml =
+        !expanded && children.length > 0
+          ? `
+            <div class="subtree-compact">
+              ${children
+                .slice(0, 4)
+                .map(
+                  (ch, idx) => `
+                  <div class="subtree-compact-item">
+                    <span class="subtree-branch">${idx === Math.min(children.length, 4) - 1 && children.length <= 4 ? '└─' : '├─'}</span>
+                    <span class="subtree-compact-title">${esc(ch.title)}</span>
+                    <span class="tag-mini">${ch.votes || 1}×</span>
+                    ${Number(ch.total_duration_seconds) > 0 ? `<span class="time-chip">${LUCIDE.clock} ${esc(fmtDurationHuman(ch.total_duration_seconds))}</span>` : ''}
+                  </div>
+                `
+                )
+                .join('')}
+              ${children.length > 4 ? `<div class="subtree-compact-more">+${children.length - 4} ${esc(t('moreSuffix'))}</div>` : ''}
+            </div>
+          `
+          : '';
+
+      const subtreeDrawerHtml =
+        expanded && children.length > 0
+          ? `
+            <div class="subtree-section">
+              <div class="drawer-label" style="margin:0 0 8px;">${LUCIDE.gitMerge} ${esc(t('subtreeTitle'))} (${children.length})</div>
+              <div class="subtree-list">
+                ${children
+                  .map((ch) => {
+                    const chDate = fmtDateCH(ch.created_at);
+                    const chAuthor = ch.submitted_by ? ` · ${ch.submitted_by}` : '';
+                    const chDur = Number(ch.total_duration_seconds) || 0;
+                    const chQuestions = Array.isArray(ch.questions) ? ch.questions : [];
+                    const chRelUp = Number(ch.relevance_up) || 0;
+                    const chRelDown = Number(ch.relevance_down) || 0;
+                    return `
+                      <div class="subtree-node">
+                        <div class="subtree-node-head">
+                          <div class="subtree-node-title-wrap">
+                            <span class="subtree-branch">├─</span>
+                            ${ampelDot(ch.feasibility || 'unbewertet')}
+                            <strong class="subtree-node-title">${esc(ch.title)}</strong>
+                            <span class="tag-mini">${ch.votes || 1}×</span>
+                            ${chDur > 0 ? `<span class="time-chip">${LUCIDE.clock} ${esc(fmtDurationHuman(chDur))}</span>` : ''}
+                            ${ch.channel ? `<span class="tag-mini">${esc(channelDisplay(ch.channel))}</span>` : ''}
+                            ${chRelUp > 0 || chRelDown > 0 ? `<span class="tag-mini">${LUCIDE.thumbsUp} ${chRelUp} · ${LUCIDE.thumbsDown} ${chRelDown}</span>` : ''}
+                          </div>
+                          ${
+                            allowReview
+                              ? `<button type="button" class="text-link js-unmerge" data-id="${ch.id}">${esc(t('unmerge'))}</button>`
+                              : ''
+                          }
+                        </div>
+                        <p class="subtree-node-desc">${esc(ch.raw_feedback || '')}</p>
+                        <div class="subtree-node-meta">${esc(chDate)}${esc(chAuthor)}</div>
+                        ${
+                          ch.internal_note
+                            ? `<div class="note-line internal" style="margin-top:6px;"><div><span class="note-key">${esc(t('internalNoteKey'))}</span>${esc(ch.internal_note)}</div></div>`
+                            : ''
+                        }
+                        ${
+                          chQuestions.length > 0
+                            ? `<div class="subtree-qa-list">
+                                ${chQuestions
+                                  .map(
+                                    (cq) => `
+                                    <div class="qa-card" style="margin-top:6px;">
+                                      <div class="qa-head">
+                                        <span style="display:inline-flex; align-items:center; gap:6px;">${roleBadgeHtml(cq.author_role)} <strong>${esc(cq.author_name || '')}</strong></span>
+                                        <span>${esc(fmtDateCH(cq.created_at))}</span>
+                                      </div>
+                                      <p class="qa-body">${esc(cq.body)}</p>
+                                      ${
+                                        cq.reply_body
+                                          ? `<div class="qa-reply">
+                                              <div class="qa-head">
+                                                <span style="display:inline-flex; align-items:center; gap:6px;">${roleBadgeHtml('owner')} <strong>${esc(cq.reply_author || t('roleOwner'))}</strong></span>
+                                                <span>${esc(cq.replied_at ? fmtDateCH(cq.replied_at) : '')}</span>
+                                              </div>
+                                              <p class="qa-body">${esc(cq.reply_body)}</p>
+                                            </div>`
+                                          : ''
+                                      }
+                                    </div>
+                                  `
+                                  )
+                                  .join('')}
+                              </div>`
+                            : ''
+                        }
+                      </div>
+                    `;
+                  })
+                  .join('')}
               </div>
             </div>
           `
@@ -1985,6 +2107,7 @@ async function loadIdeas() {
       const drawerHtml = expanded
         ? `
           <div class="idea-drawer">
+            ${subtreeDrawerHtml}
             ${tilesHtml}
             ${relLogHtml}
             ${qaSectionHtml}
@@ -2059,6 +2182,7 @@ async function loadIdeas() {
               <div class="card-head">
                 <h2 class="idea-title">${esc(item.title)}</h2>
                 <div class="head-meta">
+                  ${subtreeBadgeHtml}
                   ${qaChip}
                   ${pressureBadge}
                   ${ampelDot(feas)}
@@ -2067,6 +2191,7 @@ async function loadIdeas() {
                 </div>
               </div>
               <p class="idea-text">${esc(item.raw_feedback)}</p>
+              ${subtreeCompactHtml}
               <div class="idea-meta-line">
                 <span>${esc(dateStr)}${esc(author)}</span>
                 ${valueChips}
@@ -3054,27 +3179,6 @@ function init() {
       return;
     }
 
-    if (
-      ev.target.closest('.dur-picker') ||
-      ev.target.closest('.js-quant-form') ||
-      ev.target.closest('.js-dec-comment-form') ||
-      ev.target.closest('.case-preview')
-    ) {
-      return;
-    }
-
-    const copyBtn = ev.target.closest('.js-copy');
-    if (copyBtn) {
-      ev.stopPropagation();
-      try {
-        await navigator.clipboard.writeText(copyBtn.dataset.text || '');
-        showToast(t('toastCopied'));
-      } catch {
-        showToast(t('toastCopyFail'));
-      }
-      return;
-    }
-
     const mergeOpen = ev.target.closest('.js-merge-open');
     if (mergeOpen) {
       ev.stopPropagation();
@@ -3096,18 +3200,55 @@ function init() {
     if (mergeTarget) {
       ev.stopPropagation();
       try {
+        const tgtId = Number(mergeTarget.dataset.target);
         await api(`/api/stories/${mergeTarget.dataset.source}/merge`, {
           method: 'POST',
-          body: JSON.stringify({ targetId: Number(mergeTarget.dataset.target) })
+          body: JSON.stringify({ targetId: tgtId })
         });
         state.mergeSourceId = null;
-        state.expandedId = Number(mergeTarget.dataset.target);
-        state.expandedMentions = await api(`/api/stories/${state.expandedId}/mentions`).catch(() => []);
-        state.activeMentionId = state.expandedMentions[0]?.id ?? null;
+        await openStoryDrawer(tgtId);
         showToast(t('toastMerged'));
         await Promise.all([loadIdeas(), loadHealth()]);
       } catch (err) {
-        showToast(err.message);
+        showToast(err.message, true);
+      }
+      return;
+    }
+
+    const unmergeBtn = ev.target.closest('.js-unmerge');
+    if (unmergeBtn) {
+      ev.stopPropagation();
+      try {
+        await api(`/api/stories/${unmergeBtn.dataset.id}/unmerge`, { method: 'POST' });
+        if (state.expandedId) {
+          await openStoryDrawer(state.expandedId);
+        }
+        showToast(t('toastUnmerged'));
+        await Promise.all([loadIdeas(), loadHealth()]);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+      return;
+    }
+
+    if (
+      ev.target.closest('.dur-picker') ||
+      ev.target.closest('.js-quant-form') ||
+      ev.target.closest('.js-dec-comment-form') ||
+      ev.target.closest('.case-preview') ||
+      ev.target.closest('.merge-picker-box')
+    ) {
+      return;
+    }
+
+    const copyBtn = ev.target.closest('.js-copy');
+    if (copyBtn) {
+      ev.stopPropagation();
+      try {
+        await navigator.clipboard.writeText(copyBtn.dataset.text || '');
+        showToast(t('toastCopied'));
+      } catch {
+        showToast(t('toastCopyFail'));
       }
       return;
     }
