@@ -108,10 +108,58 @@ function createMockStore({ dbHealthy = true } = {}) {
       return p;
     },
     async listStories() {
-      return stories;
+      const roots = stories.filter((s) => !s.parent_story_id);
+      return roots.map((root) => {
+        const children = stories
+          .filter((c) => c.parent_story_id === root.id)
+          .map((ch) => ({
+            ...ch,
+            questions: questions.filter((q) => q.story_id === ch.id)
+          }));
+        return {
+          ...root,
+          own_votes: root.votes,
+          votes: root.votes + children.reduce((acc, c) => acc + (c.votes || 1), 0),
+          total_duration_seconds:
+            root.total_duration_seconds + children.reduce((acc, c) => acc + (c.total_duration_seconds || 0), 0),
+          child_count: children.length,
+          children
+        };
+      });
     },
     async getStoryById(id) {
       return stories.find((s) => s.id === id) || null;
+    },
+    async mergeStories(sourceId, targetId) {
+      if (sourceId === targetId) return null;
+      const src = stories.find((s) => s.id === sourceId);
+      let tgt = stories.find((s) => s.id === targetId);
+      if (!src || !tgt) return null;
+      if (tgt.parent_story_id && tgt.parent_story_id !== sourceId) {
+        tgt = stories.find((s) => s.id === tgt.parent_story_id) || tgt;
+      }
+      if (tgt.id === src.id) return null;
+      stories.forEach((s) => {
+        if (s.id === src.id || s.parent_story_id === src.id) {
+          s.parent_story_id = tgt.id;
+        }
+      });
+      const children = stories.filter((c) => c.parent_story_id === tgt.id);
+      return {
+        ...tgt,
+        own_votes: tgt.votes,
+        votes: tgt.votes + children.reduce((acc, c) => acc + (c.votes || 1), 0),
+        total_duration_seconds:
+          tgt.total_duration_seconds + children.reduce((acc, c) => acc + (c.total_duration_seconds || 0), 0),
+        child_count: children.length,
+        children
+      };
+    },
+    async unmergeStory(childId) {
+      const ch = stories.find((s) => s.id === childId);
+      if (!ch || !ch.parent_story_id) return null;
+      ch.parent_story_id = null;
+      return ch;
     },
     async createStory(payload) {
       const dur = Number(payload.durationSeconds) || 0;
@@ -164,7 +212,15 @@ function createMockStore({ dbHealthy = true } = {}) {
       return s;
     },
     async listStoryMentions(storyId) {
-      return mentions.filter((m) => m.story_id === storyId).reverse();
+      const childIds = new Set(stories.filter((s) => s.parent_story_id === storyId).map((s) => s.id));
+      return mentions
+        .filter((m) => m.story_id === storyId || childIds.has(m.story_id))
+        .map((m) => ({
+          ...m,
+          is_from_child: childIds.has(m.story_id),
+          source_story_title: stories.find((s) => s.id === m.story_id)?.title || ''
+        }))
+        .reverse();
     },
     async listStoryQuestions(storyId) {
       return questions.filter((q) => q.story_id === storyId);
@@ -351,19 +407,12 @@ function createMockStore({ dbHealthy = true } = {}) {
       stories.splice(idx, 1);
       return true;
     },
-    async mergeStories(sourceId, targetId) {
-      const srcIdx = stories.findIndex((x) => x.id === sourceId);
-      const tgt = stories.find((x) => x.id === targetId);
-      if (srcIdx === -1 || !tgt) return null;
-      const src = stories[srcIdx];
-      tgt.votes += src.votes;
-      tgt.total_duration_seconds += src.total_duration_seconds || 0;
-      tgt.timed_mentions += src.timed_mentions || 0;
-      mentions.forEach((m) => {
-        if (m.story_id === sourceId) m.story_id = targetId;
-      });
-      stories.splice(srcIdx, 1);
-      return tgt;
+    async updateStoryNotes(id, { internalNote, publicResponse }) {
+      const s = stories.find((x) => x.id === id);
+      if (!s) return null;
+      if (internalNote !== undefined) s.internal_note = internalNote;
+      if (publicResponse !== undefined) s.public_response = publicResponse;
+      return s;
     },
     async decideStory(id, { status, reason, publicResponse, internalNote }) {
       const s = stories.find((x) => x.id === id);
@@ -948,5 +997,95 @@ test('5-Rollen-Workflow (Dev / Supervisor / Autor-exklusive Rückfragen + Notifi
     assert.equal(otherNotifs.unreadCount, 1);
     assert.match(otherNotifs.items[0].message, /Umgesetzt/);
     assert.ok(devCookie);
+  });
+});
+
+test('Zusammenführen (Merge) bildet verlustfreien Unterbaum (inkl. Rückfragen & Notizen) und erlaubt Herauslösen (Unmerge)', async () => {
+  const app = createApp({ store: createMockStore(), sessionSecret: 'test-secret-subtree-1234567890' });
+  await withServer(app, async (baseUrl) => {
+    const adminReg = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'admin1', displayName: 'Alban Hyseni', password: 'password123' })
+    });
+    const adminCookie = adminReg.headers.get('set-cookie').split(';')[0];
+
+    const s1 = await (
+      await fetch(`${baseUrl}/api/stories`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-client-token': 'petra-tok' },
+        body: JSON.stringify({
+          title: 'Onboarding auf Französisch anbieten',
+          rawFeedback: 'Westschweizer Kunden brechen das Onboarding mangels französischer Texte ab.',
+          submittedBy: 'Petra Versuch',
+          durationSeconds: 180
+        })
+      })
+    ).json();
+
+    const s2 = await (
+      await fetch(`${baseUrl}/api/stories`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-client-token': 'max-tok' },
+        body: JSON.stringify({
+          title: 'Sprache auf Französisch',
+          rawFeedback: 'Die gesamte Oberfläche sollte zusätzlich auf Französisch umschaltbar sein.',
+          submittedBy: 'Max Muster',
+          durationSeconds: 120
+        })
+      })
+    ).json();
+
+    // Fachnotiz & Rückfrage auf s1 erfassen (dürfen beim Zusammenführen NICHT verloren gehen!)
+    await fetch(`${baseUrl}/api/stories/${s1.story.id}/notes`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ internalNote: 'Zu teuer' })
+    });
+    await fetch(`${baseUrl}/api/stories/${s1.story.id}/questions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ body: 'Was ist der Mehrwert?' })
+    });
+    await fetch(`${baseUrl}/api/stories/${s1.story.id}/questions/1/reply`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-client-token': 'petra-tok' },
+      body: JSON.stringify({ replyBody: 'Mehr Kunden die onboardet werden können.' })
+    });
+
+    // s1 als Unterthema in s2 zusammenführen
+    const mergeRes = await fetch(`${baseUrl}/api/stories/${s1.story.id}/merge`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ targetId: s2.story.id })
+    });
+    assert.equal(mergeRes.status, 200);
+
+    const listAfterMerge = await (await fetch(`${baseUrl}/api/stories`)).json();
+    assert.equal(listAfterMerge.length, 1, 'Auf dem Board erscheint nur noch das gemeinsame Hauptthema');
+    const root = listAfterMerge[0];
+    assert.equal(root.id, s2.story.id);
+    assert.equal(root.votes, 2);
+    assert.equal(root.total_duration_seconds, 300);
+    assert.equal(root.child_count, 1);
+    assert.equal(root.children[0].title, 'Onboarding auf Französisch anbieten');
+    assert.equal(root.children[0].internal_note, 'Zu teuer');
+    assert.equal(root.children[0].questions.length, 1);
+    assert.equal(root.children[0].questions[0].reply_body, 'Mehr Kunden die onboardet werden können.');
+
+    // Einzelfälle des Hauptthemas enthalten auch Fälle aus dem Unterbaum
+    const combinedMentions = await (await fetch(`${baseUrl}/api/stories/${s2.story.id}/mentions`)).json();
+    assert.equal(combinedMentions.length, 2);
+    assert.equal(combinedMentions.some((m) => m.is_from_child === true), true);
+
+    // Wieder aus dem Baum lösen (Unmerge)
+    const unmergeRes = await fetch(`${baseUrl}/api/stories/${s1.story.id}/unmerge`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie }
+    });
+    assert.equal(unmergeRes.status, 200);
+
+    const listAfterUnmerge = await (await fetch(`${baseUrl}/api/stories`)).json();
+    assert.equal(listAfterUnmerge.length, 2, 'Nach Unmerge sind wieder beide Hauptthemen eigenständig da');
   });
 });

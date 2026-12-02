@@ -119,6 +119,8 @@ export async function initDatabase(pool) {
     ALTER TABLE feedback_stories ADD COLUMN IF NOT EXISTS interaction_refs_json JSONB NOT NULL DEFAULT '[]'::jsonb;
     ALTER TABLE feedback_stories ADD COLUMN IF NOT EXISTS business_values_json JSONB NOT NULL DEFAULT '[]'::jsonb;
     ALTER TABLE feedback_stories ADD COLUMN IF NOT EXISTS owner_client_token TEXT NOT NULL DEFAULT '';
+    ALTER TABLE feedback_stories ADD COLUMN IF NOT EXISTS parent_story_id INTEGER REFERENCES feedback_stories(id) ON DELETE SET NULL;
+    CREATE INDEX IF NOT EXISTS idx_feedback_stories_parent ON feedback_stories(parent_story_id);
 
     UPDATE feedback_stories
     SET decided_at = updated_at
@@ -445,31 +447,7 @@ export function createPostgresStore(pool) {
     },
 
     async listStories({ status, moscow, q, sort } = {}) {
-      const clauses = [];
-      const params = [];
-
-      if (status && status !== 'Alle') {
-        params.push(status);
-        clauses.push(`f.status = $${params.length}`);
-      }
-      if (moscow && moscow !== 'Alle') {
-        params.push(moscow);
-        clauses.push(`f.moscow = $${params.length}`);
-      }
-      if (q && q.trim()) {
-        params.push(`%${q.trim()}%`);
-        clauses.push(`(f.title ILIKE $${params.length} OR f.raw_feedback ILIKE $${params.length} OR f.user_story ILIKE $${params.length} OR f.source_role ILIKE $${params.length})`);
-      }
-
-      const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-      const orderSql =
-        sort === 'newest'
-          ? 'ORDER BY f.created_at DESC, f.id DESC'
-          : sort === 'quickwins'
-            ? "ORDER BY (CASE WHEN f.feasibility = 'einfach' THEN 0 WHEN f.feasibility = 'mittel' THEN 1 ELSE 2 END) ASC, f.votes DESC, f.priority_score DESC"
-            : 'ORDER BY f.priority_score DESC, f.votes DESC, f.created_at DESC';
-
-      const res = await pool.query(
+      const allRes = await pool.query(
         `SELECT f.*, p.title AS process_title,
                 COALESCE((
                   SELECT SUM(CASE WHEN q.reply_body <> '' THEN 2 ELSE 1 END)::int
@@ -486,14 +464,103 @@ export function createPostgresStore(pool) {
                 ), 0) AS relevance_down
          FROM feedback_stories f
          LEFT JOIN processes p ON p.id = f.process_id
-         ${whereSql}
-         ${orderSql}`,
-        params
+         ORDER BY f.created_at ASC, f.id ASC`
       );
-      return res.rows.map((row) => ({
+
+      const allRows = allRes.rows.map((row) => ({
         ...row,
         trafficLight: calculateTrafficLight(row.due_date)
       }));
+
+      const byId = new Map(allRows.map((r) => [r.id, r]));
+      const childIds = new Set();
+      const childrenByParent = new Map();
+
+      for (const row of allRows) {
+        const pid = row.parent_story_id ? Number(row.parent_story_id) : null;
+        if (pid && pid !== row.id && byId.has(pid)) {
+          childIds.add(row.id);
+          const list = childrenByParent.get(pid) || [];
+          list.push(row);
+          childrenByParent.set(pid, list);
+        }
+      }
+
+      // Rückfragen für zusammengeführte Unterthemen direkt mitladen (verlustfreie Baum-Darstellung)
+      const questionsByChildId = new Map();
+      if (childIds.size > 0) {
+        const qRes = await pool.query(
+          `SELECT id, story_id, author_name, author_role, body, reply_body, reply_author, replied_at, created_at
+           FROM story_questions
+           WHERE story_id = ANY($1::int[])
+           ORDER BY created_at ASC, id ASC`,
+          [[...childIds]]
+        );
+        for (const qr of qRes.rows) {
+          const arr = questionsByChildId.get(qr.story_id) || [];
+          arr.push(qr);
+          questionsByChildId.set(qr.story_id, arr);
+        }
+      }
+
+      let roots = allRows
+        .filter((r) => !childIds.has(r.id))
+        .map((root) => {
+          const rawChildren = childrenByParent.get(root.id) || [];
+          const children = rawChildren.map((ch) => ({
+            ...ch,
+            questions: questionsByChildId.get(ch.id) || []
+          }));
+          const sumChild = (fn) => children.reduce((acc, c) => acc + fn(c), 0);
+          const mergedRefs = [
+            ...(Array.isArray(root.interaction_refs_json) ? root.interaction_refs_json : []),
+            ...children.flatMap((c) => (Array.isArray(c.interaction_refs_json) ? c.interaction_refs_json : []))
+          ].slice(-50);
+
+          return {
+            ...root,
+            own_votes: Number(root.votes) || 1,
+            own_duration_seconds: Number(root.total_duration_seconds) || 0,
+            votes: (Number(root.votes) || 1) + sumChild((c) => Number(c.votes) || 1),
+            total_duration_seconds:
+              (Number(root.total_duration_seconds) || 0) + sumChild((c) => Number(c.total_duration_seconds) || 0),
+            timed_mentions: (Number(root.timed_mentions) || 0) + sumChild((c) => Number(c.timed_mentions) || 0),
+            question_activity_count:
+              (Number(root.question_activity_count) || 0) + sumChild((c) => Number(c.question_activity_count) || 0),
+            open_questions_count:
+              (Number(root.open_questions_count) || 0) + sumChild((c) => Number(c.open_questions_count) || 0),
+            relevance_up: (Number(root.relevance_up) || 0) + sumChild((c) => Number(c.relevance_up) || 0),
+            relevance_down: (Number(root.relevance_down) || 0) + sumChild((c) => Number(c.relevance_down) || 0),
+            interaction_refs_json: mergedRefs,
+            child_count: children.length,
+            children
+          };
+        });
+
+      if (status && status !== 'Alle') {
+        roots = roots.filter((r) => r.status === status);
+      }
+      if (moscow && moscow !== 'Alle') {
+        roots = roots.filter((r) => r.moscow === moscow);
+      }
+      if (q && q.trim()) {
+        const needle = q.trim().toLowerCase();
+        const matchesNode = (node) =>
+          [node.title, node.raw_feedback, node.user_story, node.source_role, node.internal_note]
+            .some((field) => String(field || '').toLowerCase().includes(needle));
+        roots = roots.filter((r) => matchesNode(r) || (r.children || []).some(matchesNode));
+      }
+
+      if (sort === 'newest') {
+        roots.sort((a, b) => new Date(b.created_at) - new Date(a.created_at) || b.id - a.id);
+      } else if (sort === 'quickwins') {
+        const rank = (f) => (f === 'einfach' ? 0 : f === 'mittel' ? 1 : 2);
+        roots.sort((a, b) => rank(a.feasibility) - rank(b.feasibility) || b.votes - a.votes || b.priority_score - a.priority_score);
+      } else {
+        roots.sort((a, b) => b.priority_score - a.priority_score || b.votes - a.votes || new Date(b.created_at) - new Date(a.created_at));
+      }
+
+      return roots;
     },
 
     async getStoryById(id) {
@@ -604,15 +671,29 @@ export function createPostgresStore(pool) {
           return null;
         }
         const src = srcRes.rows[0];
-        const tgt = tgtRes.rows[0];
+        let tgt = tgtRes.rows[0];
 
-        // Alle Einzelfälle & Zeitstempel verlustfrei ins Zielthema verschieben
-        await client.query(`UPDATE story_mentions SET story_id = $1 WHERE story_id = $2`, [targetId, sourceId]);
+        // Falls das gewählte Ziel selbst schon ein Unterthema ist, sauber an dessen Wurzel-Hauptthema hängen
+        if (tgt.parent_story_id && Number(tgt.parent_story_id) !== Number(sourceId)) {
+          const rootRes = await client.query(`SELECT * FROM feedback_stories WHERE id = $1 FOR UPDATE`, [tgt.parent_story_id]);
+          if (rootRes.rowCount > 0) {
+            tgt = rootRes.rows[0];
+          }
+        }
+        if (tgt.id === src.id) {
+          await client.query('ROLLBACK');
+          return null;
+        }
 
-        const mergedRefs = [
-          ...(Array.isArray(tgt.interaction_refs_json) ? tgt.interaction_refs_json : []),
-          ...(Array.isArray(src.interaction_refs_json) ? src.interaction_refs_json : [])
-        ].slice(-50);
+        // Verlustfreier Unterbaum: Quell-Thema (inkl. eigener Rückfragen, Notizen, Relevanz-Votes & Einzelfälle)
+        // bleibt vollständig erhalten und wird als Unterknoten (parent_story_id) unter das Hauptthema gehängt!
+        // Falls das Quell-Thema bereits eigene Unterthemen hatte, wandern diese flach in denselben Hauptbaum mit.
+        await client.query(
+          `UPDATE feedback_stories
+           SET parent_story_id = $1, updated_at = NOW()
+           WHERE id = $2 OR parent_story_id = $2`,
+          [tgt.id, src.id]
+        );
 
         const mergedValues = [
           ...new Set([
@@ -621,42 +702,43 @@ export function createPostgresStore(pool) {
           ])
         ].slice(0, 8);
 
-        const nextVotes = Number(tgt.votes || 1) + Number(src.votes || 1);
-        const nextDur = Number(tgt.total_duration_seconds || 0) + Number(src.total_duration_seconds || 0);
-        const nextTimed = Number(tgt.timed_mentions || 0) + Number(src.timed_mentions || 0);
-        const nextPost =
-          tgt.status === 'Abgelehnt'
-            ? Number(tgt.post_decision_mentions || 0) + Number(src.votes || 1)
-            : Number(tgt.post_decision_mentions || 0);
-
         const updatedRes = await client.query(
           `UPDATE feedback_stories
-           SET votes = $1,
-               total_duration_seconds = $2,
-               timed_mentions = $3,
-               post_decision_mentions = $4,
-               interaction_refs_json = $5::jsonb,
-               business_values_json = $6::jsonb,
+           SET business_values_json = $1::jsonb,
                updated_at = NOW()
-           WHERE id = $7 RETURNING *`,
-          [nextVotes, nextDur, nextTimed, nextPost, JSON.stringify(mergedRefs), JSON.stringify(mergedValues), targetId]
+           WHERE id = $2 RETURNING *`,
+          [JSON.stringify(mergedValues), tgt.id]
         );
 
-        await client.query(`DELETE FROM feedback_stories WHERE id = $1`, [sourceId]);
         await client.query(
           `INSERT INTO decision_log (entity_type, entity_id, entity_title, action, reason, actor_role)
-           VALUES ('story', $1, $2, 'Zusammengeführt', $3, $4)`,
+           VALUES ('story', $1, $2, 'In Unterbaum zusammengeführt', $3, $4)`,
           [
-            targetId,
+            tgt.id,
             tgt.title,
-            `Duplikat «${src.title}» (${src.votes}×) verlustfrei in dieses Thema zusammengeführt.`,
+            `Thema «${src.title}» (${src.votes}×) verlustfrei als Unterthema eingehängt (Rückfragen, Notizen & Fälle bleiben erhalten).`,
             actorRole
           ]
         );
+        const childrenRes = await client.query(
+          `SELECT * FROM feedback_stories WHERE parent_story_id = $1 ORDER BY created_at ASC, id ASC`,
+          [tgt.id]
+        );
+        const childRows = childrenRes.rows;
+        const rootRow = updatedRes.rows[0];
         await client.query('COMMIT');
         return {
-          ...updatedRes.rows[0],
-          trafficLight: calculateTrafficLight(updatedRes.rows[0].due_date)
+          ...rootRow,
+          own_votes: Number(rootRow.votes) || 1,
+          votes: (Number(rootRow.votes) || 1) + childRows.reduce((s, c) => s + (Number(c.votes) || 1), 0),
+          total_duration_seconds:
+            (Number(rootRow.total_duration_seconds) || 0) +
+            childRows.reduce((s, c) => s + (Number(c.total_duration_seconds) || 0), 0),
+          timed_mentions:
+            (Number(rootRow.timed_mentions) || 0) + childRows.reduce((s, c) => s + (Number(c.timed_mentions) || 0), 0),
+          child_count: childRows.length,
+          children: childRows,
+          trafficLight: calculateTrafficLight(rootRow.due_date)
         };
       } catch (err) {
         await client.query('ROLLBACK');
@@ -666,12 +748,35 @@ export function createPostgresStore(pool) {
       }
     },
 
+    async unmergeStory(childId, { actorRole = 'Supervisor' } = {}) {
+      const existing = await pool.query(`SELECT * FROM feedback_stories WHERE id = $1`, [childId]);
+      if (existing.rowCount === 0 || !existing.rows[0].parent_story_id) return null;
+      const child = existing.rows[0];
+      const res = await pool.query(
+        `UPDATE feedback_stories SET parent_story_id = NULL, updated_at = NOW() WHERE id = $1 RETURNING *`,
+        [childId]
+      );
+      await pool.query(
+        `INSERT INTO decision_log (entity_type, entity_id, entity_title, action, reason, actor_role)
+         VALUES ('story', $1, $2, 'Aus Unterbaum gelöst', $3, $4)`,
+        [child.id, child.title, `Wieder als eigenständiges Hauptthema aus #${child.parent_story_id} herausgelöst.`, actorRole]
+      );
+      return {
+        ...res.rows[0],
+        trafficLight: calculateTrafficLight(res.rows[0].due_date)
+      };
+    },
+
     async listStoryMentions(storyId, limit = 150) {
       const res = await pool.query(
-        `SELECT id, story_id, delta, recorded_by, duration_seconds, interaction_ref, feedback_note, customer_ref, channel, client_token, created_at
-         FROM story_mentions
-         WHERE story_id = $1
-         ORDER BY created_at DESC, id DESC
+        `SELECT m.id, m.story_id, m.delta, m.recorded_by, m.duration_seconds, m.interaction_ref,
+                m.feedback_note, m.customer_ref, m.channel, m.client_token, m.created_at,
+                fs.title AS source_story_title,
+                (fs.id <> $1) AS is_from_child
+         FROM story_mentions m
+         JOIN feedback_stories fs ON fs.id = m.story_id
+         WHERE m.story_id = $1 OR fs.parent_story_id = $1
+         ORDER BY m.created_at DESC, m.id DESC
          LIMIT $2`,
         [storyId, Math.max(1, Math.min(300, Number(limit) || 150))]
       );
@@ -796,13 +901,16 @@ export function createPostgresStore(pool) {
 
     async listRelevanceVotes(storyId) {
       const res = await pool.query(
-        `SELECT id, story_id, voter_name, voter_role, vote, updated_at
-         FROM story_relevance_votes
-         WHERE story_id = $1
-         ORDER BY updated_at DESC, id DESC`,
+        `SELECT DISTINCT ON (rv.voter_token)
+                rv.id, rv.story_id, rv.voter_name, rv.voter_role, rv.vote, rv.updated_at,
+                fs.title AS source_story_title
+         FROM story_relevance_votes rv
+         JOIN feedback_stories fs ON fs.id = rv.story_id
+         WHERE rv.story_id = $1 OR fs.parent_story_id = $1
+         ORDER BY rv.voter_token, (rv.story_id = $1) DESC, rv.updated_at DESC, rv.id DESC`,
         [storyId]
       );
-      return res.rows;
+      return res.rows.sort((a, b) => new Date(b.updated_at) - new Date(a.updated_at) || b.id - a.id);
     },
 
     async getMyRelevanceVotes(voterToken) {
@@ -1049,23 +1157,26 @@ export function createPostgresStore(pool) {
       }
 
       const mentionJoinWhere = mentionDateClauses.length > 0 ? `WHERE ${mentionDateClauses.join(' AND ')}` : '';
-      const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+      const rootClauses = ['f.parent_story_id IS NULL', ...clauses];
+      const whereSql = `WHERE ${rootClauses.join(' AND ')}`;
 
       const storiesRes = await pool.query(
         `SELECT f.*,
-                COALESCE(mp.period_mentions, f.votes)::int AS period_mentions,
+                (f.votes + COALESCE((SELECT SUM(c.votes)::int FROM feedback_stories c WHERE c.parent_story_id = f.id), 0))::int AS tree_votes,
+                COALESCE(mp.period_mentions, f.votes + COALESCE((SELECT SUM(c.votes)::int FROM feedback_stories c WHERE c.parent_story_id = f.id), 0))::int AS period_mentions,
                 COALESCE(mp.period_duration_seconds, 0)::int AS period_duration_seconds,
                 COALESCE(mp.period_timed_mentions, 0)::int AS period_timed_mentions
          FROM feedback_stories f
          LEFT JOIN (
-           SELECT m.story_id,
+           SELECT COALESCE(fs.parent_story_id, m.story_id) AS root_story_id,
                   SUM(m.delta)::int AS period_mentions,
                   SUM(m.duration_seconds)::int AS period_duration_seconds,
                   SUM(CASE WHEN m.duration_seconds > 0 THEN m.delta ELSE 0 END)::int AS period_timed_mentions
            FROM story_mentions m
+           JOIN feedback_stories fs ON fs.id = m.story_id
            ${mentionJoinWhere}
-           GROUP BY m.story_id
-         ) mp ON mp.story_id = f.id
+           GROUP BY COALESCE(fs.parent_story_id, m.story_id)
+         ) mp ON mp.root_story_id = f.id
          ${whereSql}
          ORDER BY COALESCE(mp.period_duration_seconds, 0) DESC, COALESCE(mp.period_mentions, f.votes) DESC, f.created_at DESC`,
         params
@@ -1087,20 +1198,21 @@ export function createPostgresStore(pool) {
       let mentionsTimeline = [];
       if (storyIds.length > 0) {
         const mParams = [storyIds];
-        const mClauses = ['story_id = ANY($1::int[])'];
+        const mClauses = ['COALESCE(fs.parent_story_id, m.story_id) = ANY($1::int[])'];
         if (from) {
           mParams.push(from);
-          mClauses.push(`created_at >= $${mParams.length}::date`);
+          mClauses.push(`m.created_at >= $${mParams.length}::date`);
         }
         if (to) {
           mParams.push(to);
-          mClauses.push(`created_at < ($${mParams.length}::date + INTERVAL '1 day')`);
+          mClauses.push(`m.created_at < ($${mParams.length}::date + INTERVAL '1 day')`);
         }
         const mRes = await pool.query(
-          `SELECT TO_CHAR(DATE_TRUNC('${gran.trunc}', created_at), '${gran.fmt}') AS bucket,
-                  COALESCE(SUM(delta), 0)::int AS total,
-                  COALESCE(SUM(duration_seconds), 0)::int AS duration_seconds
-           FROM story_mentions
+          `SELECT TO_CHAR(DATE_TRUNC('${gran.trunc}', m.created_at), '${gran.fmt}') AS bucket,
+                  COALESCE(SUM(m.delta), 0)::int AS total,
+                  COALESCE(SUM(m.duration_seconds), 0)::int AS duration_seconds
+           FROM story_mentions m
+           JOIN feedback_stories fs ON fs.id = m.story_id
            WHERE ${mClauses.join(' AND ')}
            GROUP BY 1
            ORDER BY 1 ASC`,

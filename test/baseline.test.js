@@ -78,3 +78,13 @@ test('Erststart-Anleitung, Lucide (i)-Info-Zeichen & Inline-Warnung bei zu kurze
   assert.match(js, /showComposerError/);
   assert.match(js, /mindestens 10 Zeichen/i);
 });
+
+test('Unterbaum-Merge: Klick auf Merge-Ziel ist nicht durch .case-preview blockiert und zeigt Unterbaum & Unmerge', () => {
+  const js = fs.readFileSync(path.join(root, 'src', 'public', 'app.js'), 'utf8');
+  assert.match(js, /class="merge-picker-box"/);
+  assert.match(js, /class="subtree-section"/);
+  assert.match(js, /js-unmerge/);
+  const mergeIdx = js.indexOf("ev.target.closest('.js-merge-target')");
+  const previewGuardIdx = js.indexOf("ev.target.closest('.case-preview')");
+  assert.ok(mergeIdx > 0 && previewGuardIdx > mergeIdx, '.js-merge-target muss VOR dem .case-preview Guard ausgewertet werden');
+});
