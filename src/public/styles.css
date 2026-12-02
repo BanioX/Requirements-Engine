@@ -1950,6 +1950,31 @@ body {
   padding: 11px 13px;
 }
 
+.merge-confirm-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+  padding-top: 9px;
+  border-top: 1px solid var(--blue-border);
+}
+
+.merge-preview-txt {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 0.78rem;
+  color: var(--ink);
+}
+
+.btn-primary:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .subtree-compact {
   margin: 7px 0 4px 4px;
   padding-left: 10px;

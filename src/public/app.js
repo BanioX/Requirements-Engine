@@ -141,7 +141,13 @@ const I18N = {
     noNote: 'Ohne Zusatztext erfasst',
     customer: 'Kunde',
     merge: 'Zusammenführen',
-    mergePrompt: 'Als Unterthema in welches Hauptthema einhängen?',
+    mergePrompt: 'Themen im Unterbaum zusammenführen',
+    mergeDirPull: 'Hier als Unterthema aufnehmen',
+    mergeDirPush: 'Unter anderes Hauptthema hängen',
+    mergeSelectHint: 'Bitte ein Thema anklicken und mit «Übernehmen» speichern.',
+    mergePreviewParent: 'Hauptthema',
+    mergePreviewChild: 'Unterthema',
+    mergeConfirm: 'Übernehmen',
     mergeHint: 'Bleibt als sichtbarer Unterbaum inkl. Rückfragen, Notizen & Fällen erhalten.',
     subtreeTitle: 'Unterbaum · Zusammengeführte Themen',
     subtopicOne: 'Unterthema',
@@ -380,7 +386,13 @@ const I18N = {
     noNote: 'Logged without note',
     customer: 'Customer',
     merge: 'Merge into tree',
-    mergePrompt: 'Attach as subtopic under which parent topic?',
+    mergePrompt: 'Merge topics into subtree',
+    mergeDirPull: 'Pull in here as subtopic',
+    mergeDirPush: 'Attach under another parent',
+    mergeSelectHint: 'Select a topic below and click «Apply» to save.',
+    mergePreviewParent: 'Parent',
+    mergePreviewChild: 'Subtopic',
+    mergeConfirm: 'Apply',
     mergeHint: 'Preserved as a visible subtree with all questions, notes & cases intact.',
     subtreeTitle: 'Subtree · Merged Subtopics',
     subtopicOne: 'subtopic',
@@ -602,6 +614,8 @@ const state = {
   activeMentionId: null,
   showAllMentions: false,
   mergeSourceId: null,
+  mergeSelectedId: null,
+  mergeDir: 'pull_into_this', // 'pull_into_this' | 'attach_to_other'
   rolesTab: 'matrix', // 'matrix' | 'audit'
   legalTab: 'imprint', // 'imprint' | 'privacy'
   allStoriesCache: [],
@@ -1878,29 +1892,58 @@ async function loadIdeas() {
 
       const mergeBoxHtml =
         expanded && state.mergeSourceId === item.id && allowReview
-          ? `
-            <div class="merge-picker-box">
-              <div class="case-preview-top">
-                <div>
-                  <strong style="color:var(--ink);">${esc(t('mergePrompt'))}</strong>
-                  <div style="font-size:0.74rem; color:var(--silver-3); margin-top:2px;">${esc(t('mergeHint'))}</div>
+          ? (() => {
+              const picked = mergeTargets.find((x) => x.id === state.mergeSelectedId) || null;
+              const parentTitle =
+                picked && state.mergeDir === 'pull_into_this'
+                  ? item.title
+                  : picked
+                    ? picked.title
+                    : '';
+              const childTitle =
+                picked && state.mergeDir === 'pull_into_this'
+                  ? picked.title
+                  : picked
+                    ? item.title
+                    : '';
+              return `
+                <div class="merge-picker-box">
+                  <div class="case-preview-top">
+                    <div>
+                      <strong style="color:var(--ink);">${esc(t('mergePrompt'))}</strong>
+                      <div style="font-size:0.74rem; color:var(--silver-3); margin-top:2px;">${esc(t('mergeHint'))}</div>
+                    </div>
+                    <button type="button" class="text-link js-merge-cancel">${esc(t('cancel'))}</button>
+                  </div>
+                  <div class="channel-group" role="group" style="margin-top:8px;">
+                    <button type="button" class="ch-btn js-merge-dir ${state.mergeDir === 'pull_into_this' ? 'active' : ''}" data-dir="pull_into_this">${esc(t('mergeDirPull'))}</button>
+                    <button type="button" class="ch-btn js-merge-dir ${state.mergeDir === 'attach_to_other' ? 'active' : ''}" data-dir="attach_to_other">${esc(t('mergeDirPush'))}</button>
+                  </div>
+                  <div class="badge-cloud" style="margin-top:10px;">
+                    ${
+                      mergeTargets.length === 0
+                        ? `<span style="font-size:0.78rem; color:var(--silver-3);">${esc(t('noMergeTarget'))}</span>`
+                        : mergeTargets
+                            .map((tgt) => {
+                              const isSel = state.mergeSelectedId === tgt.id;
+                              return `<button type="button" class="case-badge js-merge-select ${isSel ? 'active' : ''}" data-other="${tgt.id}">${isSel ? `${LUCIDE.check}` : ''}<span>${esc(tgt.title.slice(0, 56))}</span> <span class="case-badge-dur">${tgt.votes}×</span></button>`;
+                            })
+                            .join('')
+                    }
+                  </div>
+                  <div class="merge-confirm-bar">
+                    <div class="merge-preview-txt">
+                      ${
+                        picked
+                          ? `<span>${esc(t('mergePreviewParent'))}: <strong>${esc(parentTitle)}</strong></span> <span class="subtree-branch">└─</span> <span>${esc(t('mergePreviewChild'))}: <strong>${esc(childTitle)}</strong></span>`
+                          : `<span style="color:var(--silver-3);">${esc(t('mergeSelectHint'))}</span>`
+                      }
+                    </div>
+                    <button type="button" class="btn-primary js-merge-confirm" data-current="${item.id}" ${picked ? '' : 'disabled'}>${esc(t('mergeConfirm'))}</button>
+                  </div>
                 </div>
-                <button type="button" class="text-link js-merge-cancel">${esc(t('cancel'))}</button>
-              </div>
-              <div class="badge-cloud" style="margin-top:8px;">
-                ${
-                  mergeTargets.length === 0
-                    ? `<span style="font-size:0.78rem; color:var(--silver-3);">${esc(t('noMergeTarget'))}</span>`
-                    : mergeTargets
-                        .map(
-                          (tgt) =>
-                            `<button type="button" class="case-badge js-merge-target" data-source="${item.id}" data-target="${tgt.id}"><span>${esc(tgt.title.slice(0, 56))}</span> <span class="case-badge-dur">${tgt.votes}×</span></button>`
-                        )
-                        .join('')
-                }
-              </div>
-            </div>
-          `
+              `;
+            })()
           : '';
 
       const subtreeBadgeHtml =
@@ -1937,18 +1980,19 @@ async function loadIdeas() {
               <div class="drawer-label" style="margin:0 0 8px;">${LUCIDE.gitMerge} ${esc(t('subtreeTitle'))} (${children.length})</div>
               <div class="subtree-list">
                 ${children
-                  .map((ch) => {
+                  .map((ch, idx) => {
                     const chDate = fmtDateCH(ch.created_at);
                     const chAuthor = ch.submitted_by ? ` · ${ch.submitted_by}` : '';
                     const chDur = Number(ch.total_duration_seconds) || 0;
                     const chQuestions = Array.isArray(ch.questions) ? ch.questions : [];
                     const chRelUp = Number(ch.relevance_up) || 0;
                     const chRelDown = Number(ch.relevance_down) || 0;
+                    const branchSym = idx === children.length - 1 ? '└─' : '├─';
                     return `
                       <div class="subtree-node">
                         <div class="subtree-node-head">
                           <div class="subtree-node-title-wrap">
-                            <span class="subtree-branch">├─</span>
+                            <span class="subtree-branch">${branchSym}</span>
                             ${ampelDot(ch.feasibility || 'unbewertet')}
                             <strong class="subtree-node-title">${esc(ch.title)}</strong>
                             <span class="tag-mini">${ch.votes || 1}×</span>
@@ -3183,7 +3227,32 @@ function init() {
     if (mergeOpen) {
       ev.stopPropagation();
       const id = Number(mergeOpen.dataset.id);
-      state.mergeSourceId = state.mergeSourceId === id ? null : id;
+      if (state.mergeSourceId === id) {
+        state.mergeSourceId = null;
+        state.mergeSelectedId = null;
+      } else {
+        state.mergeSourceId = id;
+        const others = state.allStoriesCache.filter((o) => o.id !== id);
+        state.mergeSelectedId = others.length === 1 ? others[0].id : null;
+        state.mergeDir = 'pull_into_this';
+      }
+      await loadIdeas();
+      return;
+    }
+
+    const mergeDirBtn = ev.target.closest('.js-merge-dir');
+    if (mergeDirBtn) {
+      ev.stopPropagation();
+      state.mergeDir = mergeDirBtn.dataset.dir === 'attach_to_other' ? 'attach_to_other' : 'pull_into_this';
+      await loadIdeas();
+      return;
+    }
+
+    const mergeSelect = ev.target.closest('.js-merge-select');
+    if (mergeSelect) {
+      ev.stopPropagation();
+      const oid = Number(mergeSelect.dataset.other);
+      state.mergeSelectedId = state.mergeSelectedId === oid ? null : oid;
       await loadIdeas();
       return;
     }
@@ -3192,21 +3261,27 @@ function init() {
     if (mergeCancel) {
       ev.stopPropagation();
       state.mergeSourceId = null;
+      state.mergeSelectedId = null;
       await loadIdeas();
       return;
     }
 
-    const mergeTarget = ev.target.closest('.js-merge-target');
-    if (mergeTarget) {
+    const mergeConfirm = ev.target.closest('.js-merge-confirm');
+    if (mergeConfirm) {
       ev.stopPropagation();
+      const curId = Number(mergeConfirm.dataset.current);
+      const otherId = Number(state.mergeSelectedId);
+      if (!curId || !otherId) return;
+      const sourceId = state.mergeDir === 'pull_into_this' ? otherId : curId;
+      const targetId = state.mergeDir === 'pull_into_this' ? curId : otherId;
       try {
-        const tgtId = Number(mergeTarget.dataset.target);
-        await api(`/api/stories/${mergeTarget.dataset.source}/merge`, {
+        await api(`/api/stories/${sourceId}/merge`, {
           method: 'POST',
-          body: JSON.stringify({ targetId: tgtId })
+          body: JSON.stringify({ targetId })
         });
         state.mergeSourceId = null;
-        await openStoryDrawer(tgtId);
+        state.mergeSelectedId = null;
+        await openStoryDrawer(targetId);
         showToast(t('toastMerged'));
         await Promise.all([loadIdeas(), loadHealth()]);
       } catch (err) {
